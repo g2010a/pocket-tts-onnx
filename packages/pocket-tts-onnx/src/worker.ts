@@ -56,7 +56,13 @@ export type Response =
 let pipeline: Pipeline | null = null;
 /** The last clone, kept here so a page can refer to it without shipping it back. */
 let cloned: Float32Array | null = null;
-let cancelled = false;
+// Cancellation by generation number: `cancel` bumps it, and any request received
+// before that (running or still queued) stops at its next frame. A boolean flag
+// raced with the next request resetting it, so a cancelled speak kept running.
+let generation = 0;
+// One request at a time: onmessage is async, so without a queue a new speak
+// would start while the previous one is still awaiting frames.
+let queue: Promise<void> = Promise.resolve();
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -88,7 +94,7 @@ async function load(id: number, options: Options): Promise<void> {
   });
 }
 
-async function speak(request: Extract<Request, { kind: "speak" }>): Promise<void> {
+async function speak(request: Extract<Request, { kind: "speak" }>, mine: number): Promise<void> {
   const { id, text, decodeSteps, temperature, seed, debug } = request;
   const frames = ready().stream(text, {
     voice: resolveVoice(request.voice),
@@ -101,7 +107,7 @@ async function speak(request: Extract<Request, { kind: "speak" }>): Promise<void
     onDebug: (payload) => post({ id, kind: "debug", debug: payload }),
   });
   for await (const frame of frames) {
-    if (cancelled) break;
+    if (generation !== mine) break;
     const copy = frame.slice();
     post({ id, kind: "frame", frame: copy }, [copy.buffer]);
   }
@@ -127,16 +133,24 @@ async function prepare(request: Extract<Request, { kind: "prepare" }>): Promise<
   post({ id: request.id, kind: "prepared" });
 }
 
-self.onmessage = async (event: MessageEvent<Request>) => {
+self.onmessage = (event: MessageEvent<Request>) => {
   const request = event.data;
   if (request.kind === "cancel") {
-    cancelled = true;
+    generation++;
+    return;
+  }
+  const mine = generation;
+  queue = queue.then(() => handle(request, mine));
+};
+
+async function handle(request: Exclude<Request, { kind: "cancel" }>, mine: number): Promise<void> {
+  if (request.kind === "speak" && generation !== mine) {
+    post({ id: request.id, kind: "done" }); // cancelled before it started
     return;
   }
   try {
-    cancelled = false;
     if (request.kind === "load") await load(request.id, request.options);
-    else if (request.kind === "speak") await speak(request);
+    else if (request.kind === "speak") await speak(request, mine);
     else if (request.kind === "clone") await clone(request);
     else if (request.kind === "prepare") await prepare(request);
   } catch (cause) {
@@ -146,4 +160,4 @@ self.onmessage = async (event: MessageEvent<Request>) => {
       message: cause instanceof Error ? cause.message : String(cause),
     });
   }
-};
+}
