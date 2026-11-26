@@ -248,6 +248,10 @@ class PocketTTSStep(nn.Module):
             eos_w = eos_w + self.out_eos_dw * lora_gate
             eos_b = eos_b + self.out_eos_db * lora_gate
         hidden = F.layer_norm(x, (self.dim,), norm_w, norm_b, flow_lm.out_norm.eps)[:, -1]
+        # pocket-tts 4.x distilled models (e.g. english_18m) project to z_dim
+        # after the final norm; both the EOS head and the flow head read that.
+        if getattr(flow_lm, "z_proj", None) is not None:
+            hidden = flow_lm.z_proj(hidden)
         return hidden, F.linear(hidden, eos_w, eos_b)
 
     # ---------------------------------------------------------------- flow LM
@@ -267,6 +271,14 @@ class PocketTTSStep(nn.Module):
         maximum is what costs; the count only decides the result.
         """
         net = self.flow_lm.flow_net
+        # One-step heads from pocket-tts 4.x: no time conditions, decode_steps ignored.
+        # The `0 * decode_steps` term keeps that graph input alive so the runtime,
+        # which always feeds it, doesn't fail on a missing input.
+        keep_input = 0.0 * decode_steps
+        if self.flow_type == "drifting":
+            return net(hidden, noise) + keep_input
+        if self.flow_type == "pointwise":
+            return noise + net(hidden, noise) + keep_input
         current = noise
         inverse = 1.0 / decode_steps
         for i in range(self.max_decode_steps):
