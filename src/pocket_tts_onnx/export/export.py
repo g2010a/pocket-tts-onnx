@@ -173,11 +173,14 @@ def _flow_transformer_matmuls(model, d_model: int) -> list[str]:
     only those projections carry a big two-dimensional weight with `d_model` on
     one side.
     """
+    # Smallest projection is d_model x d_model; scale the floor with the model so
+    # distilled variants (e.g. english_18m, d_model=512) are found too.
+    floor = min(1_000_000, d_model * d_model)
     weights = {}
     for initializer in model.graph.initializer:
         if len(initializer.dims) == 2 and d_model in initializer.dims:
             count = initializer.dims[0] * initializer.dims[1]
-            if count >= 1_000_000:
+            if count >= floor:
                 weights[initializer.name] = tuple(initializer.dims)
     return [
         node.name
